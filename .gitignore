@@ -1,0 +1,7 @@
+.gem/
+.bundle/
+.env
+*.wav
+.ruff_cache/
+pipecat/
+rubyx/target/

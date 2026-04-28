@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ruby Pipecat Voice Agent</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #1a1a2e;
+      color: #e0e0e0;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+    }
+    .container {
+      text-align: center;
+      max-width: 600px;
+      padding: 2rem;
+    }
+    h1 {
+      font-size: 1.8rem;
+      margin-bottom: 0.25rem;
+      color: #e94560;
+    }
+    .subtitle {
+      font-size: 0.85rem;
+      color: #888;
+      margin-bottom: 0.5rem;
+    }
+    .tech-stack {
+      font-size: 0.7rem;
+      color: #555;
+      margin-bottom: 2rem;
+    }
+    .tech-stack span {
+      display: inline-block;
+      padding: 2px 8px;
+      margin: 2px;
+      background: rgba(233, 69, 96, 0.1);
+      border-radius: 4px;
+      color: #e94560;
+    }
+    #btn {
+      width: 130px;
+      height: 130px;
+      border-radius: 50%;
+      border: 3px solid #e94560;
+      background: transparent;
+      color: #e94560;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.3s;
+      margin-bottom: 1.5rem;
+      position: relative;
+    }
+    #btn:hover { background: rgba(233, 69, 96, 0.1); }
+    #btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    #btn.active {
+      background: #e94560;
+      color: #fff;
+      animation: pulse 1.5s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(233, 69, 96, 0.4); }
+      50% { box-shadow: 0 0 0 20px rgba(233, 69, 96, 0); }
+    }
+    #status {
+      font-size: 0.85rem;
+      color: #888;
+      min-height: 1.2em;
+      margin-bottom: 1rem;
+    }
+    .stats {
+      display: flex;
+      justify-content: center;
+      gap: 2rem;
+      margin-bottom: 1.5rem;
+      font-size: 0.75rem;
+      color: #666;
+    }
+    .stats .label { color: #888; }
+    .stats .value { color: #e94560; font-weight: 600; }
+    #log {
+      text-align: left;
+      font-size: 0.7rem;
+      font-family: "SF Mono", "Fira Code", monospace;
+      color: #666;
+      max-height: 250px;
+      overflow-y: auto;
+      background: rgba(0,0,0,0.3);
+      border-radius: 8px;
+      padding: 0.75rem;
+      line-height: 1.4;
+    }
+    #log .info { color: #4CAF50; }
+    #log .error { color: #f44336; }
+    #log .audio { color: #2196F3; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Ruby Pipecat</h1>
+    <p class="subtitle">Real-time voice agent</p>
+    <div class="tech-stack">
+      <span>Falcon</span>
+      <span>Rubyx</span>
+      <span>Pipecat</span>
+      <span>Deepgram STT</span>
+      <span>OpenAI LLM</span>
+      <span>Cartesia TTS</span>
+    </div>
+    <button id="btn" onclick="toggleSession()">Start</button>
+    <div id="status"></div>
+    <div class="stats">
+      <div><span class="label">Audio In:</span> <span class="value" id="audioIn">0 KB</span></div>
+      <div><span class="label">Audio Out:</span> <span class="value" id="audioOut">0 KB</span></div>
+      <div><span class="label">Latency:</span> <span class="value" id="latency">--</span></div>
+    </div>
+    <div id="log"></div>
+  </div>
+
+  <script>
+    // -- Config --
+    const SAMPLE_RATE = 16000;    // Input: 16kHz mono 16-bit PCM
+    const OUTPUT_RATE = 24000;    // Output: Cartesia TTS outputs 24kHz
+    const CHUNK_MS = 20;          // Send audio every 20ms
+    const CHUNK_SAMPLES = (SAMPLE_RATE * CHUNK_MS) / 1000;
+
+    let ws = null;
+    let audioCtx = null;
+    let playbackCtx = null;
+    let micStream = null;
+    let workletNode = null;
+    let active = false;
+    let micBuffer = new Float32Array(0);
+    let nextPlayTime = 0;
+    let totalAudioIn = 0;
+    let totalAudioOut = 0;
+    let firstAudioSentTime = 0;
+    let firstAudioReceivedTime = 0;
+
+    function log(msg, cls = '') {
+      const el = document.getElementById("log");
+      const line = document.createElement("div");
+      if (cls) line.className = cls;
+      const ts = new Date().toLocaleTimeString('en-US', { hour12: false });
+      line.textContent = `[${ts}] ${msg}`;
+      el.appendChild(line);
+      el.scrollTop = el.scrollHeight;
+      console.log(msg);
+    }
+
+    function setStatus(msg) {
+      document.getElementById("status").textContent = msg;
+    }
+
+    function updateStats() {
+      document.getElementById("audioIn").textContent =
+        (totalAudioIn / 1024).toFixed(1) + " KB";
+      document.getElementById("audioOut").textContent =
+        (totalAudioOut / 1024).toFixed(1) + " KB";
+    }
+
+    async function toggleSession() {
+      if (active) {
+        stopSession();
+      } else {
+        await startSession();
+      }
+    }
+
+    async function startSession() {
+      const btn = document.getElementById("btn");
+      btn.disabled = true;
+
+      try {
+        setStatus("Requesting microphone...");
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            sampleRate: SAMPLE_RATE,
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          }
+        });
+
+        audioCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+        playbackCtx = new AudioContext({ sampleRate: OUTPUT_RATE });
+        nextPlayTime = 0;
+        totalAudioIn = 0;
+        totalAudioOut = 0;
+
+        // Register and create AudioWorklet for mic capture
+        await audioCtx.audioWorklet.addModule(createWorkletURL());
+        const source = audioCtx.createMediaStreamSource(micStream);
+        workletNode = new AudioWorkletNode(audioCtx, "pcm-capture");
+        source.connect(workletNode);
+
+        // Collect mic samples
+        workletNode.port.onmessage = (e) => {
+          if (!active) return;
+          const samples = e.data;
+          const newBuf = new Float32Array(micBuffer.length + samples.length);
+          newBuf.set(micBuffer);
+          newBuf.set(samples, micBuffer.length);
+          micBuffer = newBuf;
+
+          while (micBuffer.length >= CHUNK_SAMPLES) {
+            const chunk = micBuffer.slice(0, CHUNK_SAMPLES);
+            micBuffer = micBuffer.slice(CHUNK_SAMPLES);
+            sendAudioChunk(chunk);
+          }
+        };
+
+        // Connect WebSocket
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const wsUrl = `${proto}//${location.host}/ws`;
+        setStatus(`Connecting to ${wsUrl}...`);
+        log(`Connecting to ${wsUrl}`, 'info');
+
+        ws = new WebSocket(wsUrl);
+        ws.binaryType = "arraybuffer";
+
+        ws.onopen = () => {
+          active = true;
+          btn.textContent = "Stop";
+          btn.classList.add("active");
+          btn.disabled = false;
+          setStatus("Connected -- speak into your microphone");
+          log("WebSocket connected. Pipeline starting...", 'info');
+        };
+
+        ws.onmessage = (e) => {
+          if (e.data instanceof ArrayBuffer && e.data.byteLength > 0) {
+            totalAudioOut += e.data.byteLength;
+            updateStats();
+            playAudio(e.data);
+
+            // Measure time-to-first-audio
+            if (firstAudioReceivedTime === 0 && firstAudioSentTime > 0) {
+              firstAudioReceivedTime = performance.now();
+              const latency = (firstAudioReceivedTime - firstAudioSentTime).toFixed(0);
+              document.getElementById("latency").textContent = latency + " ms";
+              log(`First audio response in ${latency}ms`, 'audio');
+            }
+          }
+        };
+
+        ws.onerror = (e) => {
+          log(`WebSocket error`, 'error');
+          setStatus("Connection error");
+        };
+
+        ws.onclose = (e) => {
+          log(`WebSocket closed (code=${e.code})`, e.code === 1000 ? 'info' : 'error');
+          if (active) stopSession();
+        };
+
+      } catch (err) {
+        log(`Error: ${err.message}`, 'error');
+        setStatus(`Error: ${err.message}`);
+        btn.disabled = false;
+        stopSession();
+      }
+    }
+
+    function stopSession() {
+      active = false;
+      const btn = document.getElementById("btn");
+      btn.textContent = "Start";
+      btn.classList.remove("active");
+      btn.disabled = false;
+      setStatus("");
+      firstAudioSentTime = 0;
+      firstAudioReceivedTime = 0;
+
+      if (ws) { ws.close(); ws = null; }
+      if (workletNode) { workletNode.disconnect(); workletNode = null; }
+      if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+      if (audioCtx) { audioCtx.close(); audioCtx = null; }
+      if (playbackCtx) { playbackCtx.close(); playbackCtx = null; }
+      micBuffer = new Float32Array(0);
+
+      log("Session stopped.", 'info');
+    }
+
+    function sendAudioChunk(float32Samples) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+      const pcm = new Int16Array(float32Samples.length);
+      for (let i = 0; i < float32Samples.length; i++) {
+        let s = Math.max(-1, Math.min(1, float32Samples[i]));
+        pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+
+      ws.send(pcm.buffer);
+      totalAudioIn += pcm.buffer.byteLength;
+      updateStats();
+
+      if (firstAudioSentTime === 0) {
+        firstAudioSentTime = performance.now();
+      }
+    }
+
+    function playAudio(arrayBuffer) {
+      if (!playbackCtx) return;
+
+      const int16 = new Int16Array(arrayBuffer);
+      if (int16.length === 0) return;
+
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) {
+        float32[i] = int16[i] / 0x8000;
+      }
+
+      const buffer = playbackCtx.createBuffer(1, float32.length, OUTPUT_RATE);
+      buffer.getChannelData(0).set(float32);
+
+      const source = playbackCtx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(playbackCtx.destination);
+
+      // Queue playback to avoid gaps/overlaps
+      const now = playbackCtx.currentTime;
+      const startTime = Math.max(now, nextPlayTime);
+      source.start(startTime);
+      nextPlayTime = startTime + buffer.duration;
+    }
+
+    function createWorkletURL() {
+      const code = `
+        class PCMCapture extends AudioWorkletProcessor {
+          process(inputs) {
+            const input = inputs[0];
+            if (input && input[0] && input[0].length > 0) {
+              this.port.postMessage(input[0]);
+            }
+            return true;
+          }
+        }
+        registerProcessor("pcm-capture", PCMCapture);
+      `;
+      const blob = new Blob([code], { type: "application/javascript" });
+      return URL.createObjectURL(blob);
+    }
+  </script>
+</body>
+</html>
