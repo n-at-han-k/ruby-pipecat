@@ -1,0 +1,3 @@
+[submodule "rubyx"]
+	path = rubyx
+	url = https://github.com/yinho999/rubyx
